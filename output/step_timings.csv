@@ -505,3 +505,14 @@ run_at,script,seconds,exit
 2026-12-03 19:27,compute_backtest.py,96,0
 2026-12-03 19:28,make_outputs.py,65,0
 2026-12-03 19:28,check_data_quality.py,5,0
+2026-12-06 22:53,fetch_weights.py,9,0
+2026-12-06 22:54,fetch_index_prices.py,65,0
+2026-12-06 22:54,fetch_cffex_monthly.py,3,0
+2026-12-06 23:12,fetch_dividends.py,1108,0
+2026-12-06 23:21,fetch_eps_annual.py,521,0
+2026-12-06 23:22,fetch_eps_quarterly.py,70,0
+2026-12-06 23:52,fetch_stock_prices.py,1804,0
+2026-12-06 23:54,compute_adjusted_basis.py,112,0
+2026-12-06 23:56,compute_backtest.py,96,0
+2026-12-06 23:57,make_outputs.py,64,0
+2026-12-06 23:57,check_data_quality.py,4,0
