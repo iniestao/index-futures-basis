@@ -212,6 +212,36 @@ def structure_checks():
             if not ok:
                 warns.append(f"{prod} 每日权重未生效：权重覆盖 {w_cov*100:.1f}% < {MIN_W_COV*100:.0f}%")
 
+    # ---- 数据新鲜度：指数现货 vs 期货末端（抓取源静默失败会在这里暴露）----
+    # 2026-11-13 起新浪源在 Actions（Azure 海外 IP）上被拒，旧脚本吞错仍 exit 0，
+    # 指数冻结五周无人察觉。该事故的指纹正是「期货在更新、现货停住」，
+    # 故硬性对比两者最后交易日：指数应与期货同日或更新。
+    rows.append(dict(item="数据新鲜度（指数 vs 期货）", value="", status="",
+                     note="指数最后交易日 < 期货最后交易日 = 现货抓取静默失败，基差失真"))
+    fut_fp = os.path.join(RAW, "futures", "cffex_daily_all.csv")
+    fut_last = ""
+    try:
+        fdf = pd.read_csv(fut_fp, usecols=[0], dtype={0: str})
+        fut_last = str(fdf.iloc[-1, 0])
+    except Exception as e:
+        rows.append(dict(item="  期货数据", value="读取失败", status="WARN",
+                         note=f"{type(e).__name__}: {e}"))
+    for prod, cfg in PRODUCTS.items():
+        idx_fp = os.path.join(RAW, "index", f"{prod}_{cfg['sina_idx']}.csv")
+        try:
+            idf = pd.read_csv(idx_fp, usecols=[0], dtype={0: str})
+            idx_last = str(idf.iloc[-1, 0]).replace("-", "")
+            ok = bool(fut_last) and idx_last >= fut_last
+            note = f"指数 {idx_last} vs 期货 {fut_last}"
+            if not ok:
+                note += " → 现货抓取静默失败"
+                warns.append(f"{prod} 指数数据过期：现货最后交易日 {idx_last} 落后期货 {fut_last}")
+            rows.append(dict(item=f"  {prod}", value=f"指数 {idx_last} / 期货 {fut_last}",
+                             status="OK" if ok else "WARN", note=note))
+        except Exception as e:
+            rows.append(dict(item=f"  {prod}", value="读取失败", status="WARN",
+                             note=f"{type(e).__name__}: {e}"))
+
     # ---- 最新交易日四口径分化：面板末端的「全同」是预测候选缺失的指纹 ----
     # 四口径只在预测态事件（ann > t）上分化。若事件池不含「未公告候选」，t 逼近数据
     # 末端时 pred_sel 必然趋空 → 当下四口径全同 + 窗口内未公告分红整体漏算
