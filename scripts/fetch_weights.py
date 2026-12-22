@@ -133,6 +133,25 @@ def ensure_rebalance_anchor(idx, prod):
         return
     print(f"[REBALANCE] {prod} {idx}: 成分变化（最新锚点 {d_latest} vs cons 当前名单）"
           f" 调入 {len(added)} 调出 {len(removed)} -> 构建锚点 {eff:%Y-%m-%d}")
+    # 优先尝试官方生效日权重文件（调仓窗口期中证官网/相关渠道可能提供，
+    # URL 模式 closeweight/{idx}closeweight{YYYYMMDD}.xls；2026-12 实测 404，留作探测）
+    try:
+        r = requests.get(BASE + f"{idx}closeweight{eff:%Y%m%d}.xls", timeout=60)
+        if r.status_code == 200 and len(r.content) > 5000:
+            odf = pd.read_excel(io.BytesIO(r.content))
+            oc = [c for c in odf.columns if "成分券代码" in str(c) or "成份券代码" in str(c)][0]
+            ow = [c for c in odf.columns if "权重" in str(c) and "%" in str(c)][0]
+            oe = [c for c in odf.columns if "交易所" in str(c)][0]
+            ocodes = odf[oc].astype(int).astype(str).str.zfill(6)
+            osuffix = odf[oe].map(lambda s: ".SH" if "Shanghai" in str(s)
+                                  else (".BJ" if "Beijing" in str(s) else ".SZ"))
+            pd.DataFrame({"wind_code": ocodes + osuffix,
+                          "i_weight": pd.to_numeric(odf[ow]).round(4).to_numpy()}).to_csv(
+                arch, index=False, encoding="utf-8-sig")
+            print(f"[OK] archived OFFICIAL rebalance anchor -> weights/{idx}.SH_{eff:%Y%m%d}.csv")
+            return
+    except Exception:
+        pass
     mv = fetch_float_mv(set(added) | set(base_map))
     # 校准因子：留任成员 官方权重/流通市值 中位数（剔除 5*MAD 离群）
     import statistics
