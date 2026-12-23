@@ -7,6 +7,7 @@ B_adj = B + DPV = F − (S − DPV)，DPV 点数 = Σ w_i(t) × y_i × S_t
   _y 固定股息率  _d 固定分红  _p 固定派息率（均为信息集内 3 年均值外推，无前视）
 """
 import io, os, sys, glob, math, datetime as dt
+from bisect import bisect_right
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from config import (RAW, OUT, PRODUCTS, START, END, month_range, third_friday,
                     env_setup, INDEX_MEMBERS)
@@ -88,12 +89,15 @@ def roll_contract(today_ym, months_ahead):
     return y * 100 + (m - 1) % 12 + 1
 
 def four_contracts_for_day(date: dt.date):
+    # 修复（2026-12-23 待办#5）：当月、次月、随后两个季月。原先季月从「当月」起数，
+    # 当次月恰为季月时（如 11 月的次月=12月合约）次月与当季重复 → 同合约双角色
+    #（next+q1 各 4 行，如 IH2612@2026-11-16）且漏掉最远季月。现改为从「次月」之后起数。
     this_month = date.year * 100 + date.month
     tf = third_friday(this_month)
     cur = this_month if date <= tf else roll_contract(this_month, 1)
     nxt = roll_contract(cur, 1)
     qs = []
-    q = cur
+    q = nxt
     while len(qs) < 2:
         y, m = divmod(roll_contract(q, 1), 100)
         q = y * 100 + m
@@ -226,6 +230,10 @@ def load_events(product, index_code):
         df = df[df["report_year"].between(2013, dt.date.today().year)]
         pay = pd.to_numeric(df["现金分红-现金分红比例"], errors="coerce")
         df = df[(pay.notna()) & (pay > 0)]
+        # 待办#1（2026-12-23 用户确认）：取消分配/被股东大会否决的分红永不实施，
+        # 此前仍会被估计 est_ex 计入窗口（est_ex 过期前），系统性高估 DPV → 剔除。
+        _prog = df["方案进度"].astype(str).str.strip()
+        df = df[~_prog.isin(CANCEL_PROG)]
         ann = pd.to_datetime(df["预案公告日"], errors="coerce")
         ex = pd.to_datetime(df["除权除息日"], errors="coerce")
         rec = pd.to_datetime(df["股权登记日"], errors="coerce")
@@ -316,19 +324,30 @@ def load_events(product, index_code):
     return ev
 
 def build_est_ex(ev):
-    # 注（2026-12-23 待办）：已股权登记但除权除息日未回填的事件（如中行 12-10 登记）
-    # 可改估为「登记日+1」，更贴近真实；但会移动事件排序位置、使无关窗口出现浮点尾数级
-    # diff，本次为保持历史逐位一致未启用。
+    # 修复（2026-12-23 待办#3/#4）：
+    # 1) 已股权登记、除权除息日未回填 → 除息≈登记日+1（次一交易日），比「公告日+中位间隔」准
+    #   （如中行 12-10 登记除权除息日空 → 估 12-11）；
+    # 2) 公告→除息中位间隔按分红类型（年报 is_mid=0 / 中期 is_mid=1）分别取，年报间隔
+    #   （3月公告→7月除息 ~104 天）不再主导中期事件（招行中期曾被估到 12 月中）。
+    #   类型无历史时回退全历史中位，仍无则沿 prev_est+365 链。
     out = []
     for c, g in ev.groupby("code", sort=False):
-        med_iv = (pd.to_datetime(g["ex"]) - pd.to_datetime(g["ann"])).dt.days.median()
+        iv = (pd.to_datetime(g["ex"]) - pd.to_datetime(g["ann"])).dt.days
+        med_all = iv.median()
+        med_mid = iv[g["is_mid"] == 1].median()
+        med_annual = iv[g["is_mid"] == 0].median()
         prev_est = None
         for _, r in g.sort_values("ann").iterrows():
             if pd.notna(r["ex"]):
                 est = r["ex"]
+            elif pd.notna(r["rec"]):
+                est = r["rec"] + pd.Timedelta(days=1)
             else:
-                if pd.notna(r["ann"]) and med_iv == med_iv:
-                    est = r["ann"] + pd.Timedelta(days=float(med_iv))
+                med = med_mid if r["is_mid"] == 1 else med_annual
+                if med != med:
+                    med = med_all
+                if pd.notna(r["ann"]) and med == med:
+                    est = r["ann"] + pd.Timedelta(days=float(med))
                 elif prev_est is not None:
                     est = prev_est + pd.Timedelta(days=365)
                 else:
@@ -487,7 +506,47 @@ def build_events(product, index_code):
 # IF/IH 与 IC/IM 的 panel 列顺序不一致（2026-09-16 用户发现）。输出前统一重排。
 PANEL_COLUMNS = ["date", "product", "role", "contract", "expire", "spot", "future",
                  "basis_raw", "calibre", "dpv_pts", "basis_adj", "annualized_rate",
-                 "ann_rate_raw", "announced_ratio"]
+                 "ann_rate_raw", "announced_ratio",
+                 "ann_rate_raw_t", "ann_rate_t"]
+
+# ---------- 九坤口径交易日年化（2026-12-23 待办#2，两期九坤快照联合反推定稿） ----------
+# 年化 = 基差% × 245 / NT；NT = 快照日次日 → 到期日（含）的交易日数，扣真实节假日。
+# 常数 245 与 NT 口径经 12-11/12-18 两期反推（245.0±0.1）并经官方 2027 休市安排验证
+#（反推 NT 19/58/118、24/63/123 与官方日历逐格吻合）。NT=0（到期日）记 NaN（九坤显示"-"）。
+K_TRADING_DAYS = 245.0
+# 官方休市日（沪深北交易所 2026-12-23 公告），用于生成期货数据截止日之后的交易日历
+OFFICIAL_HOLIDAY_RANGES = [
+    (dt.date(2027, 1, 1),  dt.date(2027, 1, 1)),    # 元旦
+    (dt.date(2027, 2, 5),  dt.date(2027, 2, 13)),   # 春节（除夕 2/5 起休）
+    (dt.date(2027, 4, 3),  dt.date(2027, 4, 5)),    # 清明
+    (dt.date(2027, 5, 1),  dt.date(2027, 5, 5)),    # 劳动节
+    (dt.date(2027, 6, 9),  dt.date(2027, 6, 9)),    # 端午
+    (dt.date(2027, 9, 15), dt.date(2027, 9, 15)),   # 中秋
+    (dt.date(2027, 10, 1), dt.date(2027, 10, 7)),   # 国庆
+]
+
+
+def build_trading_day_calendar(fut_dates):
+    """交易日历：过去 = 期货实际交易日（含熔断等真实停市）；未来 = 工作日 − 官方休市日。
+    超出 2027 的部分仅扣周末（2028 节假日未公布；当前最远合约 2706，不受影响）。"""
+    days = sorted({dt.date.fromisoformat(d) for d in fut_dates})
+    hol = set()
+    for d0, d1 in OFFICIAL_HOLIDAY_RANGES:
+        d = d0
+        while d <= d1:
+            hol.add(d)
+            d += dt.timedelta(days=1)
+    d = days[-1] + dt.timedelta(days=1)
+    while d <= dt.date(2028, 12, 31):
+        if d.weekday() < 5 and d not in hol:
+            days.append(d)
+        d += dt.timedelta(days=1)
+    return days
+
+
+def trading_days_between(td_days, d0, d1):
+    """(d0, d1] 内的交易日数（九坤口径 NT）"""
+    return bisect_right(td_days, d1) - bisect_right(td_days, d0)
 
 
 # ---------- 已公告未实施分红的处理（2026-12-23 修复「est_ex 过期被静默丢弃」缺陷） ----------
@@ -515,6 +574,9 @@ def main(end_date=None, out_suffix=""):
     fut = fut[fut["symbol"].astype(str).str.match(r"^(IF|IH|IC|IM)\d{4}$", na=False)]
     fut["date"] = pd.to_datetime(fut["date"].astype(str), format="%Y%m%d", errors="coerce").dt.strftime("%Y-%m-%d")
     fut["close"] = pd.to_numeric(fut["close"], errors="coerce")
+
+    # 交易日历（待办#2 九坤口径 NT 用）：过去 = 期货实际交易日；未来 = 工作日 − 官方休市日
+    TD_DAYS = build_trading_day_calendar(fut["date"].dropna().unique())
 
     all_panels = []
     for prod, cfg in PRODUCTS.items():
@@ -594,6 +656,10 @@ def main(end_date=None, out_suffix=""):
                     continue
                 Fv = price_lookup.get((dstr, sym), np.nan)
                 T_rel = (T_day - dser0).days
+                # 九坤口径交易日年化（待办#2）：NT = (dd, T_day] 交易日数，年化 = 基差% × 245/NT
+                nt_days = trading_days_between(TD_DAYS, dd, T_day)
+                factor_t = (K_TRADING_DAYS / nt_days) if nt_days > 0 else np.nan
+                ann_raw_t = ((Fv - S) / S * factor_t * 100) if (nt_days > 0 and np.isfinite(Fv)) else np.nan
                 # 修复（2026-12-23）：已公告未实施、估计除息日已过期的事件不再静默丢弃，
                 # 前推 PENDING_ROLL_DAYS 天重估（见文件头 ACTIVE_PROG 注释）；其余事件行为不变。
                 stale_pending = (~E_REAL) & E_ROLL & (E_ANN <= tr) & np.isfinite(E_EX) & (E_EX <= tr)
@@ -605,7 +671,8 @@ def main(end_date=None, out_suffix=""):
                                          expire=T_day.isoformat(), spot=S, future=Fv,
                                          basis_raw=Fv - S, dpv_pts=0.0, basis_adj=Fv - S,
                                          annualized_rate=np.nan, ann_rate_raw=np.nan,
-                                         announced_ratio=np.nan, calibre=k))
+                                         announced_ratio=np.nan, calibre=k,
+                                         ann_rate_raw_t=ann_raw_t, ann_rate_t=ann_raw_t))
                     continue
                 true_sel = sel_mask & (E_ANN <= tr)
                 pred_sel = sel_mask & ~true_sel
@@ -623,10 +690,12 @@ def main(end_date=None, out_suffix=""):
                     B_adj = (Fv - S) + dpv_pts
                     ann_rate = (B_adj / S / years * 100) if years > 0 and np.isfinite(Fv) else np.nan
                     ann_rate_raw = ((Fv - S) / S / years * 100) if years > 0 and np.isfinite(Fv) else np.nan
+                    ann_rate_t = (((Fv - S) + dpv_pts) / S * factor_t * 100) if (nt_days > 0 and np.isfinite(Fv)) else np.nan
                     recs.append(dict(**out_row_base, calibre=k, dpv_pts=dpv_pts,
                                      basis_adj=(Fv - S) + dpv_pts, annualized_rate=ann_rate,
                                      ann_rate_raw=ann_rate_raw,
-                                     announced_ratio=cov))
+                                     announced_ratio=cov,
+                                     ann_rate_raw_t=ann_raw_t, ann_rate_t=ann_rate_t))
         panel = pd.DataFrame(recs).reindex(columns=PANEL_COLUMNS)
         all_panels.append(panel)
         suffix = f"_{out_suffix}" if out_suffix else ""
