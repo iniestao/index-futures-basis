@@ -228,14 +228,16 @@ def load_events(product, index_code):
         df = df[(pay.notna()) & (pay > 0)]
         ann = pd.to_datetime(df["预案公告日"], errors="coerce")
         ex = pd.to_datetime(df["除权除息日"], errors="coerce")
+        rec = pd.to_datetime(df["股权登记日"], errors="coerce")
+        prog = df["方案进度"].astype(str).str.strip()
         yr = pd.to_numeric(df["现金分红-股息率"], errors="coerce")
         eps = pd.to_numeric(df["每股收益"], errors="coerce")
         dps = pay / 10.0
         for i in df.index[ann.notna()]:
-            rows.append((code, ann.loc[i], ex.loc[i],
+            rows.append((code, ann.loc[i], ex.loc[i], rec.loc[i], prog.loc[i],
                          float(yr.loc[i]) if np.isfinite(yr.loc[i]) else np.nan,
                          float(dps.loc[i]), float(eps.loc[i]) if np.isfinite(eps.loc[i]) else np.nan))
-    ev = pd.DataFrame(rows, columns=["code", "ann", "ex", "yield_dec", "dps", "eps"])
+    ev = pd.DataFrame(rows, columns=["code", "ann", "ex", "rec", "prog", "yield_dec", "dps", "eps"])
     ev = ev.sort_values(["code", "ann"]).reset_index(drop=True)
 
     # ---- 分红类型标签（中期 vs 年报）----
@@ -314,6 +316,9 @@ def load_events(product, index_code):
     return ev
 
 def build_est_ex(ev):
+    # 注（2026-12-23 待办）：已股权登记但除权除息日未回填的事件（如中行 12-10 登记）
+    # 可改估为「登记日+1」，更贴近真实；但会移动事件排序位置、使无关窗口出现浮点尾数级
+    # diff，本次为保持历史逐位一致未启用。
     out = []
     for c, g in ev.groupby("code", sort=False):
         med_iv = (pd.to_datetime(g["ex"]) - pd.to_datetime(g["ann"])).dt.days.median()
@@ -485,6 +490,22 @@ PANEL_COLUMNS = ["date", "product", "role", "contract", "expire", "spot", "futur
                  "ann_rate_raw", "announced_ratio"]
 
 
+# ---------- 已公告未实施分红的处理（2026-12-23 修复「est_ex 过期被静默丢弃」缺陷） ----------
+# 缺陷：sel_mask=(E_EX>tr) 会把「估计除息日已过」的事件移出 DPV 窗口，但事件实际并未除息
+#（如招行 est_ex=12-15、实际仍未实施），导致近月 DPV 断崖（IF2701 6.88→0.79 点）。
+# 修复规则：
+#   1) 无股权登记日、流程仍在推进（股东大会/董事会决议通过、预披露）→ 前推重估：
+#      eff_ex = max(est_ex, t + PENDING_ROLL_DAYS)，视为「即将实施」，直到抓到真实除息日；
+#      仅对「近期公告」的事件生效（公告日距数据截止日 ≤ PENDING_MAX_ANN_AGE_DAYS）——
+#      历史上多年悬空的「股东大会通过」事件（数据从未回填除息日）属数据瑕疵，不前推、维持原行为；
+#   2) 已有股权登记日（除息≈登记日+1，大概率已除息、现货已除权）→ 不前推，视为已发生；
+#   3) 取消分配/股东大会否决的剔除另行处理（本次未启用，保持历史行为）。
+PENDING_ROLL_DAYS = 7          # 自然日；仅影响「估计已过期且仍未实施」的近期事件
+PENDING_MAX_ANN_AGE_DAYS = 180 # 公告日距数据截止日的最大天数，超过则视为悬空数据瑕疵
+ACTIVE_PROG = {"股东大会决议通过", "董事会决议通过", "预披露"}
+CANCEL_PROG = {"取消分配", "股东大会否决"}  # 本次未启用（见上 3)）
+
+
 def main(end_date=None, out_suffix=""):
     fut = pd.read_csv(FUT_CSV, header=None,
                       names=["date", "symbol", "open", "high", "low", "close",
@@ -521,6 +542,10 @@ def main(end_date=None, out_suffix=""):
         YP = {k: ev[k].to_numpy(float) for k in ("y_pred_v0", "y_fix_y", "y_fix_d", "y_fix_p", "y_fix_pq")}
         order = np.argsort(e_ex_f, kind="stable")
         E_EX, E_ANN, E_CODE = e_ex_f[order], e_ann_f[order], ev_code_idx[order]
+        E_REAL = ev["ex"].notna().to_numpy()[order]      # 真实除权除息日（非估计）
+        _today = pd.Timestamp(dt.date.today())
+        _ann_fresh = (_today - pd.to_datetime(ev["ann"])).dt.days <= PENDING_MAX_ANN_AGE_DAYS
+        E_ROLL = (ev["prog"].isin(ACTIVE_PROG) & ev["rec"].isna() & _ann_fresh).to_numpy()[order]  # 可前推的未实施事件
         YT = Y_TRUE[order]
         YPx = {k: v[order] for k, v in YP.items()}
 
@@ -569,7 +594,11 @@ def main(end_date=None, out_suffix=""):
                     continue
                 Fv = price_lookup.get((dstr, sym), np.nan)
                 T_rel = (T_day - dser0).days
-                sel_mask = (E_EX > tr) & (E_EX <= T_rel)
+                # 修复（2026-12-23）：已公告未实施、估计除息日已过期的事件不再静默丢弃，
+                # 前推 PENDING_ROLL_DAYS 天重估（见文件头 ACTIVE_PROG 注释）；其余事件行为不变。
+                stale_pending = (~E_REAL) & E_ROLL & (E_ANN <= tr) & np.isfinite(E_EX) & (E_EX <= tr)
+                eff_ex = np.where(stale_pending, np.maximum(E_EX, tr + PENDING_ROLL_DAYS), E_EX)
+                sel_mask = (eff_ex > tr) & (eff_ex <= T_rel)
                 if not sel_mask.any():
                     for k in ("y", "d", "p", "pq"):
                         recs.append(dict(date=dstr, product=prod, role=role, contract=sym,
