@@ -3,10 +3,10 @@
   "daily_len": 1905,
   "gap": 1,
   "gap_all": 1,
-  "last_day": "2026-12-23",
+  "last_day": "2026-12-24",
   "done": 1905,
-  "run_at": "2026-12-24 22:09",
-  "elapsed_s": 1945,
+  "run_at": "2026-12-27 21:41",
+  "elapsed_s": 2027,
   "cooled_s": 0,
   "ok": 1905,
   "failed": 0
