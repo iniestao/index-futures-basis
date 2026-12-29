@@ -1,12 +1,12 @@
 {
   "daily": 0,
   "daily_len": 1905,
-  "gap": 1,
-  "gap_all": 1,
-  "last_day": "2026-12-24",
+  "gap": 0,
+  "gap_all": 0,
+  "last_day": "2026-12-25",
   "done": 1905,
-  "run_at": "2026-12-27 21:41",
-  "elapsed_s": 2027,
+  "run_at": "2026-12-29 01:30",
+  "elapsed_s": 1964,
   "cooled_s": 0,
   "ok": 1905,
   "failed": 0
